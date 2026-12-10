@@ -1,0 +1,91 @@
+#!/bin/bash
+# Rendered by Terraform templatefile().
+# Terraform fills the template variables (region, db_host, db_name, secret_arn).
+# Bash variables are written as $VAR (no curly braces) so Terraform leaves them alone.
+set -uxo pipefail
+exec > >(tee /var/log/user-data.log) 2>&1
+
+dnf install -y httpd php php-mysqlnd
+
+# IMDSv2: get a session token first, then query metadata with it
+TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+
+# Static health check target for the ALB (does not touch the database)
+echo "OK" > /var/www/html/health.html
+
+cat > /var/www/html/index.php <<'PHP'
+<?php
+$creds = json_decode(@file_get_contents('/etc/app-db.json'), true);
+$dbStatus = 'Credentials not loaded yet';
+$ok = false;
+$total = null;
+$byAz = [];
+if ($creds) {
+  try {
+    $pdo = new PDO('mysql:host=${db_host};dbname=${db_name}', $creds['username'], $creds['password'],
+      [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 3]);
+    $pdo->exec('CREATE TABLE IF NOT EXISTS visits (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      instance_id VARCHAR(32), az VARCHAR(32),
+      visited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');
+    $pdo->prepare('INSERT INTO visits (instance_id, az) VALUES (?, ?)')->execute(['__INSTANCE__', '__AZ__']);
+    $total = $pdo->query('SELECT COUNT(*) FROM visits')->fetchColumn();
+    $byAz = $pdo->query('SELECT az, COUNT(*) c FROM visits GROUP BY az ORDER BY az')->fetchAll(PDO::FETCH_ASSOC);
+    $dbStatus = 'Connected to RDS MySQL';
+    $ok = true;
+  } catch (Exception $e) {
+    $dbStatus = 'DB error: ' . htmlspecialchars($e->getMessage());
+  }
+}
+?>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three-Tier AWS App</title>
+<style>
+  body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:2rem; }
+  .card { max-width:560px; margin:auto; background:#1e293b; border-radius:12px; padding:1.5rem 2rem; }
+  h1 { font-size:1.4rem; margin-top:0; }
+  .row { display:flex; justify-content:space-between; padding:.5rem 0; border-bottom:1px solid #334155; }
+  .ok { color:#4ade80; } .bad { color:#f87171; }
+  small { color:#94a3b8; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Multi-AZ Three-Tier App</h1>
+  <div class="row"><span>Served by instance</span><strong>__INSTANCE__</strong></div>
+  <div class="row"><span>Availability Zone</span><strong>__AZ__</strong></div>
+  <div class="row"><span>Database</span><strong class="<?= $ok ? 'ok' : 'bad' ?>"><?= $dbStatus ?></strong></div>
+  <?php if ($ok): ?>
+  <div class="row"><span>Total visits stored</span><strong><?= $total ?></strong></div>
+  <?php foreach ($byAz as $r): ?>
+  <div class="row"><span>Visits served from <?= htmlspecialchars($r['az']) ?></span><strong><?= $r['c'] ?></strong></div>
+  <?php endforeach; ?>
+  <?php endif; ?>
+  <p><small>Refresh a few times: the ALB spreads requests across AZs, and every instance writes to the same RDS database.</small></p>
+</div>
+</body>
+</html>
+PHP
+
+sed -i "s/__AZ__/$AZ/g; s/__INSTANCE__/$INSTANCE_ID/g" /var/www/html/index.php
+rm -f /var/www/html/index.html
+
+systemctl enable --now php-fpm httpd
+
+# Pull DB credentials from Secrets Manager (retry in case IAM/network is still settling)
+for attempt in 1 2 3 4 5 6; do
+  if aws secretsmanager get-secret-value --region ${region} --secret-id '${secret_arn}' \
+       --query SecretString --output text > /etc/app-db.json.tmp; then
+    mv /etc/app-db.json.tmp /etc/app-db.json
+    chown root:apache /etc/app-db.json
+    chmod 640 /etc/app-db.json
+    echo "DB credentials loaded on attempt $attempt"
+    break
+  fi
+  sleep 10
+done

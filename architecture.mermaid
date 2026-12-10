@@ -1,0 +1,38 @@
+flowchart TB
+    user(["Users / Internet"])
+
+    subgraph AWS["AWS Region"]
+      subgraph VPC["VPC 10.0.0.0/16"]
+        igw["Internet Gateway"]
+        alb["Application Load Balancer<br/>HTTP :80, spans both public subnets"]
+
+        subgraph AZ1["Availability Zone A"]
+          pub1["Public subnet 10.0.0.0/24<br/>NAT Gateway A"]
+          app1["Private app subnet 10.0.10.0/24<br/>EC2 (Auto Scaling Group)"]
+          db1[("Private DB subnet 10.0.20.0/24<br/>RDS MySQL PRIMARY")]
+        end
+
+        subgraph AZ2["Availability Zone B"]
+          pub2["Public subnet 10.0.1.0/24<br/>NAT Gateway B"]
+          app2["Private app subnet 10.0.11.0/24<br/>EC2 (Auto Scaling Group)"]
+          db2[("Private DB subnet 10.0.21.0/24<br/>RDS MySQL STANDBY")]
+        end
+      end
+      sm["Secrets Manager<br/>DB credentials"]
+      ssm["SSM Session Manager<br/>shell access, no SSH"]
+    end
+
+    user -->|HTTP 80| igw --> alb
+    alb -->|SG: 80 from ALB only| app1
+    alb -->|SG: 80 from ALB only| app2
+    app1 -->|SG: 3306 from app only| db1
+    app2 -->|SG: 3306 from app only| db1
+    db1 -.->|synchronous replication, auto failover| db2
+    app1 -->|outbound updates| pub1
+    app2 -->|outbound updates| pub2
+    pub1 --> igw
+    pub2 --> igw
+    app1 -.-> sm
+    app2 -.-> sm
+    ssm -.-> app1
+    ssm -.-> app2
